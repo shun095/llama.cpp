@@ -36,7 +36,7 @@ extern char **environ;
 #include <limits.h>
 #endif
 
-#define DEFAULT_STOP_TIMEOUT 10 // seconds
+#define DEFAULT_STOP_TIMEOUT 60 // seconds
 
 #define CMD_ROUTER_TO_CHILD_EXIT  "cmd_router_to_child:exit"
 #define CMD_CHILD_TO_ROUTER_READY "cmd_child_to_router:ready"
@@ -764,7 +764,7 @@ bool server_models::ensure_model_loaded(const std::string & name) {
     return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used) {
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, const std::atomic<bool> * shutting_down) {
     auto meta = get_meta(name);
     if (!meta.has_value()) {
         throw std::runtime_error("model name=" + name + " is not found");
@@ -790,7 +790,8 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             req.body,
             req.should_stop,
             base_params.timeout_read,
-            base_params.timeout_write
+            base_params.timeout_write,
+            shutting_down
             );
     return proxy;
 }
@@ -908,7 +909,7 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        return models.proxy_request(req, method, name, false);
+        return models.proxy_request(req, method, name, false, &this->shutting_down);
     };
 
     this->proxy_post = [this](const server_http_req & req) {
@@ -920,7 +921,7 @@ void server_models_routes::init_routes() {
         if (!router_validate_model(name, models, autoload, error_res)) {
             return error_res;
         }
-        return models.proxy_request(req, method, name, true); // update last usage for POST request only
+        return models.proxy_request(req, method, name, true, &this->shutting_down); // update last usage for POST request only
     };
 
     this->post_router_models_load = [this](const server_http_req & req) {
@@ -1086,7 +1087,8 @@ server_http_proxy::server_http_proxy(
         const std::string & body,
         const std::function<bool()> should_stop,
         int32_t timeout_read,
-        int32_t timeout_write
+        int32_t timeout_write,
+        const std::atomic<bool> * shutting_down
         ) {
     // shared between reader and writer threads
     auto cli  = std::make_shared<httplib::Client>(host, port);
@@ -1149,9 +1151,12 @@ server_http_proxy::server_http_proxy(
         req.content_receiver = content_receiver;
     }
 
+    // flag to signal shutdown polling thread to stop
+    std::atomic<bool> request_completed{false};
+
     // start the proxy thread
     SRV_DBG("start proxy thread %s %s\n", req.method.c_str(), req.path.c_str());
-    this->thread = std::thread([cli, pipe, req]() {
+    this->thread = std::thread([cli, pipe, req, &request_completed]() {
         auto result = cli->send(std::move(req));
         if (result.error() != httplib::Error::Success) {
             auto err_str = httplib::to_string(result.error());
@@ -1160,9 +1165,28 @@ server_http_proxy::server_http_proxy(
             pipe->write({{}, 0, "proxy error: " + err_str, ""}); // body
         }
         pipe->close_write(); // signal EOF to reader
+        request_completed.store(true, std::memory_order_relaxed);
         SRV_DBG("%s", "client request thread ended\n");
     });
     this->thread.detach();
+
+    // start a polling thread to monitor shutdown flag and interrupt the request if needed
+    std::thread shutdown_poll_thread([cli, pipe, &request_completed, shutting_down]() {
+        constexpr auto poll_interval = std::chrono::milliseconds(100);
+        while (!request_completed.load(std::memory_order_relaxed)) {
+            if (shutting_down && shutting_down->load(std::memory_order_relaxed)) {
+                // shutdown requested, interrupt the ongoing request
+                SRV_DBG("%s", "shutdown detected, interrupting proxy request");
+                cli->stop();
+                pipe->write({{}, 500, "", ""}); // header
+                pipe->write({{}, 0, "server is shutting down", ""}); // body
+                pipe->close_write(); // signal EOF to reader
+                return;
+            }
+            std::this_thread::sleep_for(poll_interval);
+        }
+    });
+    shutdown_poll_thread.detach();
 
     // wait for the first chunk (headers)
     {
@@ -1175,6 +1199,7 @@ server_http_proxy::server_http_proxy(
                 this->content_type = std::move(header.content_type);
             }
         } else {
+            cli->stop();
             SRV_DBG("%s", "no response headers received (request cancelled?)\n");
         }
     }

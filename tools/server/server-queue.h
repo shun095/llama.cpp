@@ -148,6 +148,9 @@ public:
 
     // terminate the waiting loop
     void terminate();
+
+    // terminate the waiting loop and send error results to all waiting tasks
+    void terminate_with_error_msg(const std::string & error_msg);
 };
 
 // utility class to make working with server_queue and server_response easier

@@ -298,11 +298,14 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
+        // Check if we've been terminated (e.g., via terminate_with_error_msg)
+        // If running is false and there are no results, we should return nullptr
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
-            std::terminate(); // we cannot return here since the caller is HTTP code
+            return nullptr;
         }
+
+        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
         if (cr_res == std::cv_status::timeout) {
             return nullptr;
         }
@@ -332,6 +335,23 @@ void server_response::send(server_task_result_ptr && result) {
 }
 
 void server_response::terminate() {
+    running = false;
+    condition_results.notify_all();
+}
+
+void server_response::terminate_with_error_msg(const std::string & error_msg) {
+    std::unique_lock<std::mutex> lock(mutex_results);
+    
+    // Send error results to all waiting tasks
+    for (int id_task : waiting_task_ids) {
+        RES_WRN("sending error to waiting task, id = %d: %s\n", id_task, error_msg.c_str());
+        auto error = std::make_unique<server_task_result_error>();
+        error->id = id_task;
+        error->err_type = ERROR_TYPE_SERVER;
+        error->err_msg = error_msg;
+        queue_results.emplace_back(std::move(error));
+    }
+    
     running = false;
     condition_results.notify_all();
 }

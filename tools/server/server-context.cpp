@@ -2877,6 +2877,7 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+    impl->queue_results.terminate_with_error_msg("Server is shutting down");
 }
 
 llama_context * server_context::get_llama_context() const {

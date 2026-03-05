@@ -227,6 +227,8 @@ int main(int argc, char ** argv) {
         ctx_http.is_ready.store(true);
 
         shutdown_handler = [&](int) {
+            // Signal shutdown to reject new proxy requests immediately
+            models_routes->shutting_down.store(true, std::memory_order_relaxed);
             ctx_http.stop();
         };
 

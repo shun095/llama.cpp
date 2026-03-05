@@ -138,7 +138,7 @@ public:
     bool ensure_model_loaded(const std::string & name);
 
     // proxy an HTTP request to the model instance
-    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used);
+    server_http_res_ptr proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, const std::atomic<bool> * shutting_down = nullptr);
 
     // notify the router server that a model instance is ready
     // return the monitoring thread (to be joined by the caller)
@@ -149,6 +149,7 @@ struct server_models_routes {
     common_params params;
     json webui_settings = json::object();
     server_models models;
+    std::atomic<bool> shutting_down{false}; // Flag to signal shutdown in router mode
     server_models_routes(const common_params & params, int argc, char ** argv)
             : params(params), models(params, argc, argv) {
         if (!this->params.webui_config_json.empty()) {
@@ -187,7 +188,8 @@ public:
                       const std::string & body,
                       const std::function<bool()> should_stop,
                       int32_t timeout_read,
-                      int32_t timeout_write
+                      int32_t timeout_write,
+                      const std::atomic<bool> * shutting_down = nullptr
                       );
     ~server_http_proxy() {
         if (cleanup) {
